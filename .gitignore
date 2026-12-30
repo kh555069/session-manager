@@ -4,5 +4,6 @@
 *.bak
 .env
 .claude/
+.leader-agent/
 snapshots/
 fzf
