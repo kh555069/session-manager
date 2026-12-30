@@ -30,11 +30,19 @@ setup_env() {
 # Stop the isolated tmux server by ending its pane processes: once every pane
 # exits, tmux closes the sessions and the server exits on its own. This only
 # sees the server under $TMUX_TMPDIR, never the user's.
+# HUP, not TERM: an interactive shell ignores TERM and would keep the server.
 teardown_env() {
-  local pid
+  local pid server
+  server=$(tmux display-message -p '#{pid}' 2>/dev/null) || return 0
+  [[ -n "$server" ]] || return 0
   for pid in $(tmux list-panes -a -F '#{pane_pid}' 2>/dev/null); do
-    kill "$pid" 2>/dev/null || true
+    kill -HUP "$pid" 2>/dev/null || true
   done
+  for _ in $(seq 50); do
+    kill -0 "$server" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  fail "tmux server $server still running after the test"
 }
 
 # Create a detached test session whose pane runs a long sleep.
