@@ -471,6 +471,7 @@ export TM_NOTIFY_CMD='jq -r "\(.host)/\(.tmux_session) \(.state): \(.message // 
 |--------------------|---------------------|--------------------------|
 | `TM_PROJECT_BASE`  | tm.sh 上兩層目錄     | 新建 session 時的目錄選單 |
 | `TM_SNAPSHOT_KEEP` | `48`                 | `tm save` 保留的帶時間戳快照份數 |
+| `TM_BACKGROUND_MIN` | `60`                | 程式執行多少秒以上才會被 `tm save` 記錄 |
 | `TM_SORT`          | （未設定）            | 設為 `recent` 時不把 blocked 排到最上面 |
 | `TM_GROUPS`        | `on`                 | 設為 `off` 時顯示不分組的平面清單 |
 | `TM_CLAUDE_CMD`    | `claude`             | 接回 parked session 時使用的 Claude 指令 |
@@ -505,6 +506,8 @@ tm screens myapp                      # 顯示 myapp 上次備份時的畫面
 tm screens myapp --from 20261012T033000Z  # 顯示指定歷史快照的畫面
 tm screens myapp --pane 0.1           # 只看 window 0 的 pane 1
 tm screens myapp | less -R            # 分頁查看；輸入 /═══ 後按 n 在 pane 間跳轉
+tm background                         # 列出上次備份時各 pane 正在執行的程式
+tm background myapp --from 20261012T033000Z  # 只看一個 session，並指定歷史快照
 ```
 
 Codex ID 會直接從執行中的 pane 偵測。若無法取得精確 ID，還原時會退回 Claude 的 `--continue` 或 Codex 依工作目錄選取的 `--last` 行為。
@@ -512,6 +515,8 @@ Codex ID 會直接從執行中的 pane 偵測。若無法取得精確 ID，還�
 最新快照儲存於 `<tm-dir>/snapshots/sessions.json`（與 `tm.sh` 同層目錄），每次儲存也會另寫一份帶時間戳的副本到 `snapshots/history/sessions-<YYYYMMDDTHHMMSSZ>.json`（UTC）。`tm save` 保留最新 48 份歷史快照（以 30 分鐘間隔約為一天），更舊的會自動刪除；可用 `TM_SNAPSHOT_KEEP` 調整份數。`--from` 可接時間戳、歷史檔名或檔案路徑。
 
 每次儲存也會擷取每個 pane 的可見畫面（保留 ANSI 顏色，使用 `tmux capture-pane -e`），存到 `snapshots/history/screens-<stamp>/<session>/<window>.<pane>.ans`，每個 pane 一個檔案。`tm screens` 依快照 JSON 列出各 session 的 pane，並在每個 pane 前加上一行標題，即可看到當時各 session 的最後畫面；畫面會和對應快照一起清除。由於 pane 輸出可能含敏感資訊，畫面目錄權限為僅擁有者可讀（`700`）。備份資料存在專案目錄內，不會覆蓋使用者既有的備份。
+
+每次儲存也會記錄各 pane 中已執行至少 60 秒（`TM_BACKGROUND_MIN`）的程式：Claude pane 記錄 agent 啟動的指令，一般 shell pane 記錄執行中的程式，並附工作目錄與已執行時間。還原無法讓這些程式繼續，所以 `tm restore` 只會列出，不會自動重跑：部署或合併之類的工作重複執行可能造成損害。`tm background` 可查看完整指令。看似密碼或 token 的值會盡量遮蔽，快照檔僅擁有者可讀（`600`）。不會記錄的有：Codex 啟動的指令，以及 Claude 對話內部的計時器與排程。
 
 ### Cron 自動備份
 

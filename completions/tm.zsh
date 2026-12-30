@@ -57,6 +57,7 @@ _tm() {
     'install-claude-hook:Install exact Claude session ID tracking'
     'snapshots:Show snapshot contents or history'
     'screens:Show pane screens captured at save time'
+    'background:Show programs that were running at save time'
     'help:Show usage information'
   )
 
@@ -116,6 +117,11 @@ _tm() {
       _arguments -s \
         '--from[Use a history snapshot]:snapshot:_tm_snapshots' \
         '--pane[Show one pane only]:window.pane (e.g. 0.1):' \
+        '1:session:_tm_sessions' && ret=0
+      ;;
+    background|bg)
+      _arguments -s \
+        '--from[Use a history snapshot]:snapshot:_tm_snapshots' \
         '1:session:_tm_sessions' && ret=0
       ;;
     snapshots|snaps)

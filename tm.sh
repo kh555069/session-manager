@@ -59,6 +59,12 @@ readonly SNAPSHOT_DIR="${SCRIPT_DIR}/snapshots"
 readonly SNAPSHOT_FILE="${SNAPSHOT_DIR}/sessions.json"
 readonly SNAPSHOT_HISTORY_DIR="${SNAPSHOT_DIR}/history"
 readonly SNAPSHOT_KEEP="${TM_SNAPSHOT_KEEP:-48}"
+# Seconds a program must have run before 'tm save' records it
+if [[ "${TM_BACKGROUND_MIN:-}" =~ ^[0-9]+$ ]]; then
+  readonly BACKGROUND_MIN="$TM_BACKGROUND_MIN"
+else
+  readonly BACKGROUND_MIN=60
+fi
 readonly PROJECT_BASE="${TM_PROJECT_BASE:-${SCRIPT_DIR%/*}}"
 readonly FZF="${SCRIPT_DIR}/fzf"
 unset _self
@@ -2264,7 +2270,10 @@ ${C_BOLD}Usage:${C_RESET}
   tm snapshots --list   List timestamped snapshot history
   tm screens [<session>] [--pane <window>.<pane>] [--from <snapshot>]
                         Show pane screens captured at save time (latest by default)
-  tm help               Show this help
+  tm background [<session>] [--from <snapshot>]
+                        Show the programs that were running in panes at save time
+                        (restore lists them but never restarts them)
+  tm help             Show this help
 
 ${C_BOLD}Interactive menu shortcuts:${C_RESET}
   Enter     Attach to selected session (on a group row: fold/unfold)
@@ -2285,6 +2294,8 @@ ${C_BOLD}Environment variables:${C_RESET}
                      Default: two levels above tm.sh
   TM_SNAPSHOT_KEEP   Number of timestamped snapshots kept by 'tm save'
                      Default: 48
+  TM_BACKGROUND_MIN  Seconds a program must have run before 'tm save' records it
+                     Default: 60
   TM_SORT            Set to 'recent' to stop floating blocked agents to the top
   TM_GROUPS          Set to 'off' for a flat session list without groups
   TM_CLAUDE_CMD      Claude command used to revive parked sessions (default: claude)
@@ -3641,6 +3652,143 @@ _capture_pane_screen() {
     || echo "(capture failed)" >"$out_file"
 }
 
+# Print a JSON object of the programs running in each pane, keyed by
+# "<session>\t<window>\t<pane>". Restore cannot bring these back, so the
+# snapshot keeps what they were. In an agent pane only the commands the agent
+# started are listed (Claude Code runs them through a shell-snapshots wrapper);
+# its MCP servers and helpers are not. Short-lived commands are left out.
+_background_programs() {
+  local py_bg
+  py_bg=$(cat <<'PY'
+import json, os, re, subprocess, sys
+
+min_seconds = int(sys.argv[1])
+Q = chr(39)
+SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "login"}
+MAX_COMMAND = 4000
+# lsof lives in /usr/sbin on macOS, which cron leaves out of PATH
+os.environ["PATH"] = os.environ.get("PATH", "/usr/bin:/bin") + ":/usr/sbin"
+
+def run(args, timeout=20):
+    try:
+        r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+        return r.stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+def seconds(etime):
+    days, _, clock = etime.rpartition("-")
+    total = 0
+    for part in clock.split(":"):
+        total = total * 60 + int(part)
+    return total + int(days or 0) * 86400
+
+procs, children = {}, {}
+for line in run(["ps", "-axww", "-o", "pid=,ppid=,etime=,command="]).splitlines():
+    parts = line.split(None, 3)
+    if len(parts) < 4:
+        continue
+    try:
+        pid, ppid, age = int(parts[0]), int(parts[1]), seconds(parts[2])
+    except ValueError:
+        continue
+    procs[pid] = (age, parts[3])
+    children.setdefault(ppid, []).append(pid)
+
+def base(token):
+    return os.path.basename(token.lstrip("-"))
+
+def is_agent(command):
+    tokens = command.split()[:2]
+    if not tokens:
+        return False
+    if base(tokens[0]) in ("claude", "codex"):
+        return True
+    return len(tokens) > 1 and base(tokens[0]) in SHELLS | {"node"} and base(tokens[1]) in ("claude", "codex")
+
+def has_agent(pid):
+    return pid in procs and (is_agent(procs[pid][1]) or any(has_agent(c) for c in children.get(pid, [])))
+
+SECRET = r"(?:[\w-]*(?:token|secret|passwd|password|api[_-]?key|credential)[\w-]*|\w*_pat)"
+VALUE = r"(?:\"[^\"]*\"|" + Q + "[^" + Q + r"]*" + Q + r"|[^\s\"" + Q + r"]+)"
+
+def redact(text):
+    text = re.sub(r"(?i)(\bauthorization\s*:\s*(?:bearer|basic)\s+|\bbearer\s+)[^\s\"" + Q + r"]+", r"\1***", text)
+    text = re.sub(r"(://)[^/\s@\"" + Q + r"]+@", r"\1***@", text)
+    text = re.sub(r"(?i)\b(" + SECRET + r")(\s*=\s*)" + VALUE, r"\1\2***", text)
+    text = re.sub(r"(?i)(--" + SECRET + r"\s+)" + VALUE, r"\1***", text)
+    return re.sub(r"(\bsshpass\s+-p\s*)" + VALUE, r"\1***", text)
+
+def original_command(command):
+    # Claude Code: "source .../shell-snapshots/... && eval <quoted command> < /dev/null && pwd -P ..."
+    start = command.find("eval ", command.find("/shell-snapshots/"))
+    if "/shell-snapshots/" in command and start >= 0:
+        body = command[start + len("eval "):]
+        ends = [e for e in (body.rfind(" < /dev/null && pwd -P"), body.rfind(" && pwd -P")) if e >= 0]
+        if ends:
+            body = body[:min(ends)]
+        if len(body) >= 2 and body[0] == Q and body[-1] == Q:
+            body = body[1:-1]
+        command = body.replace(Q + "\"" + Q + "\"" + Q, Q).replace(Q + "\\" + Q + Q, Q)
+    # ps prints control characters in octal
+    return command.replace("\\012", "\n").replace("\\011", "\t").strip()
+
+def programs(root):
+    found = []
+    def walk(pid, in_agent):
+        for child in children.get(pid, []):
+            age, command = procs[child]
+            if in_agent:
+                if "/shell-snapshots/" in command:
+                    found.append(child)
+            elif is_agent(command):
+                walk(child, True)
+            elif has_agent(child):
+                walk(child, False)
+            else:
+                found.append(child)
+    if root in procs:
+        command = procs[root][1]
+        if is_agent(command):
+            walk(root, True)
+        elif base(command.split()[0]) in SHELLS or has_agent(root):
+            walk(root, False)
+        else:
+            found.append(root)
+    return [p for p in found if procs[p][0] >= min_seconds]
+
+result = {}
+panes = sys.stdin.read().splitlines()
+if not procs or not panes:
+    sys.exit(1)  # unknown, which must not be saved as "none"
+for line in panes:
+    key, _, pid = line.rpartition("\t")
+    if pid.isdigit():
+        pids = programs(int(pid))
+        if pids:
+            result[key] = pids
+
+dirs, current = {}, None
+wanted = [str(p) for pids in result.values() for p in pids]
+if wanted:
+    for line in run(["lsof", "-a", "-d", "cwd", "-Fpn", "-p", ",".join(wanted)]).splitlines():
+        if line.startswith("p"):
+            current = int(line[1:])
+        elif line.startswith("n"):
+            dirs[current] = line[1:]
+
+print(json.dumps({key: [{
+    "command": redact(original_command(procs[p][1]))[:MAX_COMMAND],
+    "path": dirs.get(p),
+    "seconds": procs[p][0],
+} for p in pids] for key, pids in result.items()}))
+PY
+)
+  # Listed here, not in Python: under cron tmux may exist only as the wrapper above
+  tmux list-panes -a -F '#{session_name}	#{window_index}	#{pane_index}	#{pane_pid}' 2>/dev/null \
+    | python3 -c "$py_bg" "$BACKGROUND_MIN"
+}
+
 # Save snapshot of all tmux sessions, windows, panes & layouts
 _cmd_save() {
   if ! _has_tmux_server; then
@@ -3674,6 +3822,10 @@ _cmd_save() {
   local pane_line pane_idx pane_active pane_path pane_pid pane_id
   local has_claude claude_mode claude_session_id has_codex codex_session_id
   local session_screens
+
+  # Taken first: the loop below can take minutes on a busy machine
+  local background
+  background=$(_background_programs) || background=""
 
   while IFS= read -r session; do
     [[ -z "$session" ]] && continue
@@ -3721,6 +3873,14 @@ out_path = sys.argv[2]
 history_dir = sys.argv[3]
 keep = int(sys.argv[4])
 
+# Commands arrive on fd 3 rather than in argv, where ps would show them.
+# None means the list could not be read, which is not the same as empty.
+try:
+    with os.fdopen(3) as f:
+        background = json.load(f)
+except (OSError, ValueError):
+    background = None
+
 sessions = {}  # name -> {"name", "active_window", "windows": {idx: {...}}}
 for line in sys.stdin.read().splitlines():
     if not line:
@@ -3748,6 +3908,7 @@ for line in sys.stdin.read().splitlines():
         "claude_session_id": cl_session or None,
         "has_codex": has_codex == "true",
         "codex_session_id": codex_session or None,
+        "background": None if background is None else background.get(f"{sname}\t{w_idx}\t{p_idx}", []),
     }
 
 out_sessions = []
@@ -3769,7 +3930,8 @@ data = {"version": 2, "timestamp": timestamp, "sessions": out_sessions}
 def write_atomic(path):
     # Write via temp file so a crash never leaves a truncated snapshot
     tmp = f"{path}.tmp-{os.getpid()}"
-    with open(tmp, "w") as f:
+    # Owner-only: the commands of background programs can hold private details
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
         json.dump(data, f, indent=2)
     os.replace(tmp, path)
 
@@ -3795,15 +3957,19 @@ for screens in glob.glob(os.path.join(history_dir, "screens-*")):
 n_sess = len(out_sessions)
 n_win  = sum(len(s["windows"]) for s in out_sessions)
 n_pane = sum(len(w["panes"]) for s in out_sessions for w in s["windows"])
-print(f"{n_sess}\t{n_win}\t{n_pane}")
+n_bg   = sum(len(p["background"] or []) for s in out_sessions for w in s["windows"] for p in w["panes"])
+print(f"{n_sess}\t{n_win}\t{n_pane}\t{n_bg}")
 PY
 )
 
-  local summary n_sess n_win n_pane
-  summary=$(printf '%s' "$tsv" | python3 -c "$py_save" "$timestamp" "$SNAPSHOT_FILE" "$SNAPSHOT_HISTORY_DIR" "$SNAPSHOT_KEEP")
-  IFS=$'\t' read -r n_sess n_win n_pane <<<"$summary"
+  local summary n_sess n_win n_pane n_bg
+  summary=$(printf '%s' "$tsv" | python3 -c "$py_save" "$timestamp" "$SNAPSHOT_FILE" "$SNAPSHOT_HISTORY_DIR" "$SNAPSHOT_KEEP" 3<<<"$background")
+  IFS=$'\t' read -r n_sess n_win n_pane n_bg <<<"$summary"
 
-  echo -e "${C_GREEN}✓${C_RESET} Saved ${C_BOLD}${n_sess:-0}${C_RESET} sessions · ${C_BOLD}${n_win:-0}${C_RESET} windows · ${C_BOLD}${n_pane:-0}${C_RESET} panes → ${C_DIM}${SNAPSHOT_FILE}${C_RESET}"
+  echo -e "${C_GREEN}✓${C_RESET} Saved ${C_BOLD}${n_sess:-0}${C_RESET} sessions · ${C_BOLD}${n_win:-0}${C_RESET} windows · ${C_BOLD}${n_pane:-0}${C_RESET} panes · ${C_BOLD}${n_bg:-0}${C_RESET} background programs → ${C_DIM}${SNAPSHOT_FILE}${C_RESET}"
+  if [[ -z "$background" ]]; then
+    echo -e "${C_YELLOW}⚠ Could not list background programs; the snapshot does not include them${C_RESET}" >&2
+  fi
 
   _clean_orphan_states
 }
@@ -4111,6 +4277,103 @@ PY
   if [[ "${n_codex:-0}" -gt 0 ]]; then
     echo -e "${C_BOLD}Codex resumed in ${n_codex} panes${C_RESET}"
   fi
+  # Sessions that already existed were not interrupted
+  _show_background "$snapshot" brief "" "$existing"
+}
+
+# Print the background programs recorded in a snapshot.
+# Args: <snapshot> <brief|full> [only this session] [sessions to leave out]
+_show_background() {
+  local py_show_bg
+  py_show_bg=$(cat <<'PY'
+import json, os, re, sys
+
+path, mode, only, skip = sys.argv[1:5]
+brief = mode == "brief"
+B, D, Y, R, X = "\033[1m", "\033[2m", "\033[33m", "\033[31m", "\033[0m"
+
+data = json.load(open(path))
+stamp = data.get("timestamp", "?").replace("-", "").replace(":", "")
+skip = set(filter(None, skip.splitlines()))
+sessions = [s for s in data.get("sessions", []) if s["name"] not in skip and (not only or s["name"] == only)]
+if only and not sessions:
+    print(f"{R}✗ Session not in snapshot {stamp}: {only}{X}", file=sys.stderr)
+    sys.exit(1)
+
+home = os.environ.get("HOME", "")
+
+def clean(text):
+    # Saved commands are outside text: no escape sequences on the terminal
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
+
+def age(seconds):
+    d, h, m = seconds // 86400, seconds % 86400 // 3600, seconds % 3600 // 60
+    return f"{d}d{h}h" if d else f"{h}h{m}m" if h else f"{m}m"
+
+rows, unknown = [], False
+for s in sessions:
+    for w in s.get("windows", []):
+        for p in w.get("panes", []):
+            programs = p.get("background")
+            unknown = unknown or programs is None
+            if programs:
+                rows.append((f"{s['name']}:{w['index']}.{p['index']}", p, programs))
+
+total = sum(len(r[2]) for r in rows)
+if rows:
+    title = "were running and have NOT been restarted" if brief else f"in snapshot {stamp}"
+    print(f"\n{Y if brief else B}{total} background programs {title}{X}")
+    for where, pane, programs in rows:
+        agent = f"  {D}claude {pane['claude_session_id'][:8]}{X}" if pane.get("claude_session_id") else ""
+        print(f"\n  {B}{clean(where)}{X}{agent}")
+        for prog in programs:
+            command = clean(prog["command"])
+            if brief:
+                command = " ".join(command.split())
+                command = command[:157] + "..." if len(command) > 160 else command
+            else:
+                command = command.replace("\n", "\n      ")
+            print(f"    • {command}")
+            cwd = prog.get("path") or "?"
+            cwd = "~" + cwd[len(home):] if home and (cwd == home or cwd.startswith(home + "/")) else cwd
+            print(f"      {D}ran {age(prog['seconds'])} when saved, in {clean(cwd)}{X}")
+    if brief:
+        print(f"\n{D}Full commands: tm background --from {stamp}{X}")
+elif not brief and not unknown:
+    print(f"No background programs in snapshot {stamp}")
+if unknown and not brief:
+    print(f"{D}Snapshot {stamp} has panes without this record (saved by an older tm, or the list could not be read){X}")
+PY
+)
+  python3 -c "$py_show_bg" "$1" "$2" "${3:-}" "${4:-}"
+}
+
+# Show the background programs recorded at save time; latest snapshot by default
+_cmd_background() {
+  local session="" from="" snapshot
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --from)
+        if [[ -z "${2:-}" ]]; then
+          echo -e "${C_RED}✗ --from requires a snapshot name${C_RESET}" >&2
+          return 1
+        fi
+        from="$2"
+        shift
+        ;;
+      --from=*) from="${1#--from=}" ;;
+      -*)
+        echo -e "${C_RED}✗ Unknown background option: ${1}${C_RESET}" >&2
+        echo -e "${C_DIM}  Usage: tm background [<session>] [--from <snapshot>]${C_RESET}" >&2
+        return 1
+        ;;
+      *) session="$1" ;;
+    esac
+    shift
+  done
+  _check_cmd python3
+  snapshot=$(_resolve_snapshot "$from") || exit 1
+  _show_background "$snapshot" full "$session"
 }
 
 # List snapshot history, newest first
@@ -4392,6 +4655,7 @@ case "${1:-}" in
   install-claude-hook) _cmd_install_claude_hook ;;
   snapshots|snaps) _cmd_snapshots "${2:-}" ;;
   screens)         _cmd_screens "${@:2}" ;;
+  background|bg)   _cmd_background "${@:2}" ;;
   help|--help|-h)  _cmd_help ;;
   --version|-v)    echo "tm v${VERSION}" ;;
 

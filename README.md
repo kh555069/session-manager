@@ -470,6 +470,7 @@ Three layers of protection to prevent accidental session termination:
 |--------------------|----------------------------|--------------------------------------|
 | `TM_PROJECT_BASE`  | Two levels above tm.sh     | Directory menu for creating new sessions |
 | `TM_SNAPSHOT_KEEP` | `48`                       | Number of timestamped snapshots kept by `tm save` |
+| `TM_BACKGROUND_MIN` | `60`                      | Seconds a program must have run before `tm save` records it |
 | `TM_SORT`          | (unset)                    | `recent` stops floating blocked agents to the top |
 | `TM_GROUPS`        | `on`                       | `off` shows a flat session list without groups |
 | `TM_CLAUDE_CMD`    | `claude`                   | Command used to resume agents of a parked session |
@@ -504,6 +505,8 @@ tm screens myapp                      # Show myapp's screens at the last save
 tm screens myapp --from 20261012T033000Z  # Screens from a history snapshot
 tm screens myapp --pane 0.1           # Only window 0, pane 1
 tm screens myapp | less -R            # Page through; type /═══ then n to jump between panes
+tm background                         # Programs that were running in panes at the last save
+tm background myapp --from 20261012T033000Z  # One session, from a history snapshot
 ```
 
 Codex IDs are detected directly from the running pane. If an exact ID is unavailable, restore falls back to Claude's `--continue` behavior or Codex's directory-scoped `--last` behavior.
@@ -511,6 +514,8 @@ Codex IDs are detected directly from the running pane. If an exact ID is unavail
 The latest snapshot is saved to `<tm-dir>/snapshots/sessions.json` (next to `tm.sh`), and each save also writes a timestamped copy to `snapshots/history/sessions-<YYYYMMDDTHHMMSSZ>.json` (UTC). `tm save` keeps the newest 48 history snapshots (about one day at a 30-minute interval) and deletes older ones; set `TM_SNAPSHOT_KEEP` to change the limit. `--from` accepts the stamp, the history file name, or a file path.
 
 Each save also captures the visible screen of every pane (with ANSI colors, via `tmux capture-pane -e`) into `snapshots/history/screens-<stamp>/<session>/<window>.<pane>.ans`, one file per pane. `tm screens` lists each session's panes from the snapshot JSON and prints every pane under a header line so you can see what each session looked like at that moment; screens are pruned together with their snapshot. The screens directory is owner-only (`700`), since pane output may contain sensitive data. This keeps backup data inside the project directory and avoids overwriting any existing user backups.
+
+Each save also records the programs that were running in the panes for at least 60 seconds (`TM_BACKGROUND_MIN`): in a Claude pane the commands the agent started, in a shell pane the running program, each with its directory and age. Restoring cannot bring these back, so `tm restore` lists them and never restarts them: running a deploy or a merge twice can do harm. `tm background` shows the full commands. Values that look like passwords or tokens are masked on a best-effort basis, and snapshot files are owner-only (`600`). Not recorded: commands started by Codex, and timers that live inside a Claude conversation.
 
 ### Auto-save via Cron
 
